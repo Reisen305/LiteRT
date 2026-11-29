@@ -1005,10 +1005,19 @@ litert_bin(
 litert_bin(
     name = "gsv_vits_jni",
     srcs = ["gsv_vits_jni.cc"],
+    copts = ["-std=c++17"],
+    features = ["-no_undefined"],
     linkshared = 1,
+    linkopts = [
+        "-Wl,-z,max-page-size=16384",
+        "-Wl,-z,common-page-size=16384",
+        "-Wl,-z,undefs",
+        "-Wl,--allow-shlib-undefined",
+    ],
     ungrte = True,
     visibility = ["//visibility:public"],
     deps = [
+        "@pytorch_android//:libtorch_cpp",
         "//litert/cc:litert_common",
         "//litert/cc:litert_compiled_model",
         "//litert/cc:litert_environment",

@@ -3,11 +3,13 @@
 #include <dlfcn.h>
 
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "absl/types/span.h"
+#include "torch/script.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_compiled_model.h"
 #include "litert/cc/litert_environment.h"
@@ -16,6 +18,10 @@
 #include "litert/cc/litert_tensor_buffer.h"
 
 namespace {
+
+constexpr int kT2sLayers = 24;
+constexpr int kT2sCompactLength = 406;
+constexpr int kT2sHidden = 512;
 
 struct VitsRunner {
   VitsRunner(litert::Environment env, litert::CompiledModel model,
@@ -28,6 +34,12 @@ struct VitsRunner {
   litert::CompiledModel model;
   std::vector<litert::TensorBuffer> inputs;
   std::vector<litert::TensorBuffer> outputs;
+};
+
+struct T2sRunner {
+  explicit T2sRunner(torch::jit::Module module) : module(std::move(module)) {}
+
+  torch::jit::Module module;
 };
 
 void Throw(JNIEnv* env, const char* message) {
@@ -53,6 +65,25 @@ std::string JString(JNIEnv* env, jstring value) {
 
 VitsRunner* AsRunner(jlong handle) {
   return reinterpret_cast<VitsRunner*>(handle);
+}
+
+T2sRunner* AsT2sRunner(jlong handle) {
+  return reinterpret_cast<T2sRunner*>(handle);
+}
+
+c10::List<at::Tensor> MakeTensorList(JNIEnv* env, jfloatArray values) {
+  const jsize length = env->GetArrayLength(values);
+  std::vector<float> flat(length);
+  env->GetFloatArrayRegion(values, 0, length, flat.data());
+  c10::List<at::Tensor> result;
+  const int layer_size = kT2sCompactLength * kT2sHidden;
+  for (int layer = 0; layer < kT2sLayers; ++layer) {
+    result.push_back(torch::from_blob(flat.data() + layer * layer_size,
+                                      {1, kT2sCompactLength, kT2sHidden},
+                                      torch::kFloat32)
+                         .clone());
+  }
+  return result;
 }
 
 }  // namespace
@@ -178,6 +209,90 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeBenchmark(
     if (env->ExceptionCheck()) return 0;
   }
   return count;
+}
+
+JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateT2s(
+    JNIEnv* env, jobject, jstring module_path) {
+  try {
+    auto module = torch::jit::load(JString(env, module_path));
+    module.eval();
+    return reinterpret_cast<jlong>(new T2sRunner(std::move(module)));
+  } catch (const std::exception& error) {
+    Throw(env, error.what());
+    return 0;
+  }
+}
+
+JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2s(
+    JNIEnv* env, jobject, jlong handle, jlongArray y_values_array,
+    jfloatArray key_flat, jfloatArray value_flat, jint top_k,
+    jfloat temperature, jfloat top_p, jfloat repetition_penalty,
+    jint max_steps, jint eos, jintArray generated) {
+  auto* runner = AsT2sRunner(handle);
+  if (runner == nullptr) {
+    Throw(env, "null T2S native handle");
+    return 0;
+  }
+  try {
+    const jsize y_len = env->GetArrayLength(y_values_array);
+    if (y_len < 2) {
+      Throw(env, "invalid T2S y sequence");
+      return 0;
+    }
+    const jsize flat_len =
+        kT2sLayers * kT2sCompactLength * kT2sHidden;
+    if (env->GetArrayLength(key_flat) != flat_len ||
+        env->GetArrayLength(value_flat) != flat_len) {
+      Throw(env, "invalid T2S cache size");
+      return 0;
+    }
+
+    std::vector<int64_t> y_values(y_len);
+    env->GetLongArrayRegion(y_values_array, 0, y_len, y_values.data());
+    const int64_t prompt_len = y_len - 1;
+    auto y = torch::from_blob(y_values.data(), {1, y_len}, torch::kInt64).clone();
+    auto xy_pos = runner->module
+                      .run_method("token_position", y_values.back(), prompt_len)
+                      .toTensor();
+    auto key_list = MakeTensorList(env, key_flat);
+    auto value_list = MakeTensorList(env, value_flat);
+
+    std::vector<int32_t> tokens;
+    const int steps = max_steps < 1 ? 0 : max_steps;
+    for (int idx = 1; idx <= steps; ++idx) {
+      auto tuple = runner->module
+                       .run_method("forward", static_cast<int64_t>(idx),
+                                   static_cast<int64_t>(top_k),
+                                   static_cast<double>(temperature),
+                                   static_cast<double>(top_p),
+                                   static_cast<double>(repetition_penalty),
+                                   prompt_len, y, xy_pos, key_list, value_list)
+                       .toTuple();
+      y = tuple->elements()[0].toTensor();
+      xy_pos = tuple->elements()[1].toTensor();
+      const int64_t last = tuple->elements()[2].toInt();
+      key_list = tuple->elements()[3].toTensorList();
+      value_list = tuple->elements()[4].toTensorList();
+      if (last == eos) break;
+      tokens.push_back(static_cast<int32_t>(last));
+    }
+
+    const jsize capacity = env->GetArrayLength(generated);
+    const jsize count = static_cast<jsize>(
+        tokens.size() < static_cast<size_t>(capacity) ? tokens.size() : capacity);
+    if (count > 0) {
+      env->SetIntArrayRegion(generated, 0, count, tokens.data());
+    }
+    return count;
+  } catch (const std::exception& error) {
+    Throw(env, error.what());
+    return 0;
+  }
+}
+
+JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeDestroyT2s(
+    JNIEnv*, jobject, jlong handle) {
+  delete AsT2sRunner(handle);
 }
 
 JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeDestroy(

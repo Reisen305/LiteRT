@@ -144,6 +144,15 @@ http_archive(
     url = "https://github.com/apple/coremltools/archive/8.0.tar.gz",
 )
 
+# PyTorch Android 2.1.0 supplies the matching C++ JIT headers and the
+# libpytorch_jni.so that already ships in the Android app.
+http_archive(
+    name = "pytorch_android",
+    build_file = "//third_party/pytorch_android:pytorch_android.BUILD",
+    sha256 = "c1a5efebb598aaff1a80b3c40735615b9a5b83bc92f4729e2c53110b72b5f0c4",
+    urls = ["https://repo1.maven.org/maven2/org/pytorch/pytorch_android/2.1.0/pytorch_android-2.1.0.aar"],
+)
+
 # Declare LiteRT-owned external repositories.
 load("//:litert_workspace.bzl", "litert_workspace")
 
