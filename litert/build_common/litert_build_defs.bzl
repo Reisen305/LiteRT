@@ -428,6 +428,7 @@ def litert_dynamic_lib(
         so_name,
         export_litert_only = False,
         ungrte = False,
+        user_link_flags = [],
         **cc_lib_kwargs):
     """
     LiteRT dynamic library rule.
@@ -464,10 +465,10 @@ def litert_dynamic_lib(
         **cc_lib_kwargs
     )
 
-    user_link_flags = []
+    user_link_flags = list(user_link_flags)
     additional_linker_inputs = []
     if export_litert_only:
-        user_link_flags = export_lrt_only_linkopt()
+        user_link_flags += export_lrt_only_linkopt()
         additional_linker_inputs = export_lrt_only_script()
     cc_shared_library(
         name = shared_lib_name,
@@ -538,6 +539,8 @@ def litert_dispatch_api(
     kwargs_no_linkopts = dict(kwargs)
     if "linkopts" in kwargs_no_linkopts:
         kwargs_no_linkopts.pop("linkopts")
+    if "user_link_flags" in kwargs_no_linkopts:
+        kwargs_no_linkopts.pop("user_link_flags")
 
     litert_lib(
         name = common_name,

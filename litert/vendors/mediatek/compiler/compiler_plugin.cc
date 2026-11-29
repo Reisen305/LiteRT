@@ -660,6 +660,21 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   for (int op_idx = 0; op_idx < num_ops; ++op_idx) {
     selected[op_idx] = support_flags[op_idx];
   }
+  // R8 experiment: keep the consumer of PReLU_prelu;5 on CPU so the delegate
+  // boundary moves from [1,1024,1] to the following [1,1024] tensor.
+  for (int op_idx = 0; op_idx < num_ops; ++op_idx) {
+    if (!selected[op_idx]) continue;
+    for (const auto& input : ops[op_idx].Inputs()) {
+      const std::string name(input.Name());
+      if (name.find("PReLU_prelu;5") != std::string::npos) {
+        LITERT_LOG(LITERT_WARNING,
+                   "R8_FORCE_CPU op_idx=%d code=%d input=%s", op_idx,
+                   ops[op_idx].Code(), name.c_str());
+        selected[op_idx] = false;
+        break;
+      }
+    }
+  }
   DropTrivialComponents(ops, selected);
   for (int op_idx = 0; op_idx < num_ops; ++op_idx) {
     if (selected[op_idx]) {

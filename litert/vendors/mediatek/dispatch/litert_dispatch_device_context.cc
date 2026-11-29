@@ -14,10 +14,13 @@
 
 #include "litert/vendors/mediatek/dispatch/litert_dispatch_device_context.h"
 
+#include <android/hardware_buffer.h>
 #include <sys/mman.h>
 
+#include <cinttypes>
 #include <cstddef>
 #include <memory>
+#include <string>
 
 #include "neuron/api/NeuronAdapter.h"
 #include "absl/strings/str_format.h"  // from @com_google_absl
@@ -84,6 +87,22 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
               runtime_context_->get_tensor_buffer_ahwb(tensor_buffer, &ahwb);
           status != kLiteRtStatusOk) {
         return Error(status, "Failed to get AHWB");
+      }
+      {
+        std::string dims;
+        for (int i = 0; i < tensor_type.layout.rank; ++i) {
+          if (i != 0) dims += ",";
+          dims += std::to_string(tensor_type.layout.dimensions[i]);
+        }
+        AHardwareBuffer_Desc desc{};
+        AHardwareBuffer_describe(ahwb, &desc);
+        LITERT_LOG(LITERT_WARNING,
+                   "R8_AHWB_REGISTER size=%zu offset=%zu rank=%d dims=[%s] "
+                   "w=%u h=%u layers=%u format=%u usage=%" PRIu64,
+                   tensor_buffer_size, tensor_buffer_offset,
+                   tensor_type.layout.rank, dims.c_str(), desc.width,
+                   desc.height, desc.layers, desc.format,
+                   static_cast<uint64_t>(desc.usage));
       }
 #else
       return Error(kLiteRtStatusErrorRuntimeFailure,

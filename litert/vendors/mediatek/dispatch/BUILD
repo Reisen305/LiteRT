@@ -71,6 +71,7 @@ litert_dispatch_api(
     ],
     shared_lib_name = "dispatch_api_so",
     so_name = "libLiteRtDispatch_MediaTek.so",
+    user_link_flags = ["-landroid"],
     static_srcs = [
         "dispatch_api_static.cc",
     ],

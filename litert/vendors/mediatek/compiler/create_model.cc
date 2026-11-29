@@ -88,6 +88,26 @@ Expected<void> CreateModel(const LiteRtCompilerContext* ctx,
     output_indices.push_back(*operand_index);
   }
 
+  {
+    const auto& inputs = partition.Inputs();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      std::string dims;
+      auto ranked = inputs[i].RankedTensorType();
+      if (ranked.HasValue()) {
+        const auto& type = ranked.Value();
+        const auto& layout = type.Layout();
+        for (uint32_t d = 0; d < layout.Rank(); ++d) {
+          if (d != 0) dims += ",";
+          dims += std::to_string(layout.Dimensions()[d]);
+        }
+      }
+      LITERT_LOG(LITERT_WARNING,
+                 "R8_COMPILE_INPUT index=%zu operand=%u name=%s dims=[%s]",
+                 i, input_indices[i], std::string(inputs[i].Name()).c_str(),
+                 dims.c_str());
+    }
+  }
+
   if (neuron_adapter_api.api().model_identify_inputs_and_outputs(
           model, input_indices.size(), input_indices.data(),
           output_indices.size(), output_indices.data()) != NEURON_NO_ERROR) {

@@ -15,6 +15,7 @@
 #include "litert/vendors/mediatek/dispatch/litert_dispatch_invocation_context.h"
 
 #include <array>
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -178,6 +179,16 @@ Expected<std::pair<NeuronModelPtr, NeuronCompilationPtr>> LoadFromDlaBytecode(
                  "Failed to add extension operation");
   }
 
+  {
+    std::string operands;
+    for (size_t i = 0; i + 1 < input_op_number.size(); ++i) {
+      if (i != 0) operands += ",";
+      operands += std::to_string(input_op_number[i]);
+    }
+    LITERT_LOG(LITERT_WARNING,
+               "R8_EXECUTION_INPUTS num_inputs=%zu input_operands=[%s]",
+               input_op_number.size() - 1, operands.c_str());
+  }
   if (neuron_adapter_api.api().model_identify_inputs_and_outputs(
           model->get(), input_op_number.size() - 1, input_op_number.data(),
           output_op_number.size(),
@@ -407,6 +418,16 @@ LiteRtDispatchInvocationContextT::IoRequirementsBuilder::Create(
       kLiteRtTensorBufferTypeDmaBuf,
   };
 
+  {
+    std::string stride_str;
+    for (size_t i = 0; i < strides_.size(); ++i) {
+      if (i != 0) stride_str += ",";
+      stride_str += std::to_string(strides_[i]);
+    }
+    LITERT_LOG(LITERT_WARNING, "R8_BUFFER_REQUIREMENT buffer_size=%zu strides=[%s]",
+               buffer_size_, stride_str.c_str());
+  }
+
   LiteRtTensorBufferRequirements requirements;
   if (auto status = runtime_context->create_tensor_buffer_requirements(
           kSupportedTensorBufferTypes.size(),
@@ -428,6 +449,16 @@ LiteRtDispatchInvocationContextT::GetInputRequirements(
              "MediaTek GetInputRequirements called for index %d, "
              "tensor_type.element_type=%d (Float32=%d)",
              input_index, tensor_type.element_type, kLiteRtElementTypeFloat32);
+  {
+    std::string dims;
+    for (int i = 0; i < tensor_type.layout.rank; ++i) {
+      if (i != 0) dims += ",";
+      dims += std::to_string(tensor_type.layout.dimensions[i]);
+    }
+    LITERT_LOG(LITERT_WARNING,
+               "R8_INPUT_LAYOUT input_index=%d rank=%d dims=[%s]", input_index,
+               tensor_type.layout.rank, dims.c_str());
+  }
 
   if (input_index < 0 || input_index >= input_requirements_builders_.size()) {
     return litert::Error(
@@ -470,8 +501,33 @@ LiteRtDispatchInvocationContextT::GetInputRequirements(
       return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                            "Failed to get input padded dimensions");
     }
+    {
+      std::string raw_dims;
+      for (size_t i = 0; i < padded_dimensions.size(); ++i) {
+        if (i != 0) raw_dims += ",";
+        raw_dims += std::to_string(padded_dimensions[i]);
+      }
+      LITERT_LOG(LITERT_WARNING,
+                 "R8_NPU_PADDED_DIMS input_index=%d raw=[%s]", input_index,
+                 raw_dims.c_str());
+    }
     // Crop padded_dimensions as part of the workaround described above.
-    padded_dimensions.resize(tensor_type.layout.rank);
+    // MediaTek returns NHWC-style 4D dimensions; for lower-rank tensors the
+    // meaningful dimensions are the trailing ones, so keep the last `rank`.
+    const size_t crop_from =
+        padded_dimensions.size() - tensor_type.layout.rank;
+    padded_dimensions.erase(padded_dimensions.begin(),
+                            padded_dimensions.begin() + crop_from);
+    {
+      std::string cropped_dims;
+      for (size_t i = 0; i < padded_dimensions.size(); ++i) {
+        if (i != 0) cropped_dims += ",";
+        cropped_dims += std::to_string(padded_dimensions[i]);
+      }
+      LITERT_LOG(LITERT_WARNING,
+                 "R8_CROPPED_DIMS input_index=%d cropped=[%s]", input_index,
+                 cropped_dims.c_str());
+    }
 
     input_requirements_builders_[input_index] =
         std::make_unique<IoRequirementsBuilder>(buffer_size, padded_dimensions,
@@ -533,7 +589,12 @@ LiteRtDispatchInvocationContextT::GetOutputRequirements(
                            "Failed to get output padded dimensions");
     }
     // Crop padded_dimensions as part of the workaround described above.
-    padded_dimensions.resize(tensor_type.layout.rank);
+    // MediaTek returns NHWC-style 4D dimensions; for lower-rank tensors the
+    // meaningful dimensions are the trailing ones, so keep the last `rank`.
+    const size_t crop_from =
+        padded_dimensions.size() - tensor_type.layout.rank;
+    padded_dimensions.erase(padded_dimensions.begin(),
+                            padded_dimensions.begin() + crop_from);
 
     output_requirements_builders_[output_index] =
         std::make_unique<IoRequirementsBuilder>(buffer_size, padded_dimensions,
@@ -552,10 +613,24 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
     return litert::Error(neuron_memory_info.Error());
   }
 
-  if (neuron_adapter_api_.api().execution_set_input_from_memory(
-          execution_, graph_input_index, nullptr,
-          neuron_memory_info->neuron_memory, neuron_memory_info->offset,
-          neuron_memory_info->size) != NEURON_NO_ERROR) {
+  LITERT_LOG(LITERT_WARNING,
+             "R8_MTK_ATTACH_INPUT graph_input_index=%d handle=%" PRIu64
+             " neuron_memory=%p offset=%zu size=%zu",
+             graph_input_index, tensor_buffer_handle,
+             static_cast<void*>(neuron_memory_info->neuron_memory),
+             neuron_memory_info->offset, neuron_memory_info->size);
+
+  int set_status = neuron_adapter_api_.api().execution_set_input_from_memory(
+      execution_, graph_input_index, nullptr,
+      neuron_memory_info->neuron_memory, neuron_memory_info->offset,
+      neuron_memory_info->size);
+  if (set_status != NEURON_NO_ERROR) {
+    LITERT_LOG(LITERT_WARNING,
+               "R8_MTK_SET_INPUT_FAILED graph_input_index=%d handle=%" PRIu64
+               " neuron_memory=%p offset=%zu size=%zu status=%d",
+               graph_input_index, tensor_buffer_handle,
+               static_cast<void*>(neuron_memory_info->neuron_memory),
+               neuron_memory_info->offset, neuron_memory_info->size, set_status);
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Failed to set execution input from memory");
   }

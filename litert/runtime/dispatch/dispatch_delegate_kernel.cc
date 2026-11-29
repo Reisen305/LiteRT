@@ -1264,6 +1264,27 @@ DispatchDelegateKernel::AttachBuffersToInvocationContextsIfNeeded(
       }
 
       LiteRtTensorBufferHandle buffer_handle = handle_iter->second;
+      std::string dims;
+      int rank = 0;
+      int type = -1;
+      if (auto* tfl_tensor =
+              TfLiteOpaqueContextGetOpaqueTensor(context, tensor_idx)) {
+        type = TfLiteOpaqueTensorType(tfl_tensor);
+        rank = TfLiteOpaqueTensorNumDims(tfl_tensor);
+        for (int d = 0; d < rank; ++d) {
+          if (d != 0) dims += ",";
+          dims += std::to_string(TfLiteOpaqueTensorDim(tfl_tensor, d));
+        }
+      }
+      LITERT_LOG(LITERT_WARNING,
+                 "R8_KERNEL_INPUT node=%d port=%d tensor_idx=%d handle=%" PRIu64
+                 " buffer_size=%zu packed_size=%zu used_size=%zu"
+                 " rank=%d type=%d dims=[%s]",
+                 node_idx, i, tensor_idx, buffer_handle,
+                 tensor_buffer_info.tensor_buffer->buffer_size(),
+                 tensor_buffer_info.tensor_buffer->packed_buffer_size(),
+                 tensor_buffer_info.tensor_buffer_used_size, rank, type,
+                 dims.c_str());
       LITERT_RETURN_IF_ERROR(
           LiteRtDispatchAttachInput(invocation_context, i, buffer_handle));
     }

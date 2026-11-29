@@ -1002,6 +1002,23 @@ litert_bin(
     deps = [":benchmark_model_main"] + litert_gpu_accelerator_deps(),
 )
 
+litert_bin(
+    name = "gsv_vits_jni",
+    srcs = ["gsv_vits_jni.cc"],
+    linkshared = 1,
+    ungrte = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_environment_options",
+        "//litert/cc:litert_options",
+        "//litert/cc:litert_tensor_buffer",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
 cc_binary(
     name = "benchmark_model_allgpu",
     deps = [
