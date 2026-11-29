@@ -130,7 +130,8 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreate(
   auto outputs = compiled->CreateOutputBuffers();
   ThrowIfError(env, outputs);
   if (env->ExceptionCheck()) return 0;
-  if (inputs->size() != 5 || outputs->size() != 1) {
+  // 5 inputs = baseline (no semantic mask); 6 inputs = with semantic padding mask.
+  if ((inputs->size() != 5 && inputs->size() != 6) || outputs->size() != 1) {
     Throw(env, "unexpected VITS signature");
     return 0;
   }
@@ -142,7 +143,8 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreate(
 
 JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRun(
     JNIEnv* env, jobject, jlong handle, jintArray semantic, jintArray text,
-    jfloatArray refer, jfloatArray sv, jfloatArray mask, jfloatArray output) {
+    jfloatArray refer, jfloatArray sv, jfloatArray mask, jfloatArray semantic_mask,
+    jfloatArray output) {
   auto* runner = AsRunner(handle);
   if (runner == nullptr) {
     Throw(env, "null native handle");
@@ -162,6 +164,11 @@ JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRun(
   ThrowIfError(env, runner->inputs[2].Write(absl::MakeConstSpan(ref)));
   ThrowIfError(env, runner->inputs[3].Write(absl::MakeConstSpan(emb)));
   ThrowIfError(env, runner->inputs[4].Write(absl::MakeConstSpan(msk)));
+  if (runner->inputs.size() > 5 && semantic_mask != nullptr) {
+    std::vector<float> sem_msk(80);
+    env->GetFloatArrayRegion(semantic_mask, 0, sem_msk.size(), sem_msk.data());
+    ThrowIfError(env, runner->inputs[5].Write(absl::MakeConstSpan(sem_msk)));
+  }
   if (env->ExceptionCheck()) return;
 
   ThrowIfError(env, runner->model.Run(absl::MakeConstSpan(runner->inputs),

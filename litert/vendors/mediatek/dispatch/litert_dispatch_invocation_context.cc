@@ -631,6 +631,36 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
                graph_input_index, tensor_buffer_handle,
                static_cast<void*>(neuron_memory_info->neuron_memory),
                neuron_memory_info->offset, neuron_memory_info->size, set_status);
+    // Fallback: setInputFromMemory fails for partition-boundary tensors that
+    // Neuron cannot import as external memory. Use plain setInput (copy from
+    // the CPU buffer). Lock temporarily so we don't hold the buffer across
+    // the delegate kernel's own Lock() call.
+    if (neuron_adapter_api_.api().execution_set_input != nullptr) {
+      void* host_addr = nullptr;
+      const LiteRtRuntimeContext* rc = device_context_->runtime_context();
+      if (rc->lock_tensor_buffer(neuron_memory_info->tensor_buffer, &host_addr,
+                                 kLiteRtTensorBufferLockModeRead) ==
+          kLiteRtStatusOk) {
+        const void* src = static_cast<const char*>(host_addr) +
+                          neuron_memory_info->offset;
+        int copy_status = neuron_adapter_api_.api().execution_set_input(
+            execution_, graph_input_index, /*type=*/nullptr, src,
+            neuron_memory_info->size);
+        rc->unlock_tensor_buffer(neuron_memory_info->tensor_buffer);
+        if (copy_status == NEURON_NO_ERROR) {
+          LITERT_LOG(LITERT_WARNING,
+                     "R8_MTK_SET_INPUT_FALLBACK_OK graph_input_index=%d size=%zu",
+                     graph_input_index, neuron_memory_info->size);
+          return {};
+        }
+        LITERT_LOG(LITERT_WARNING,
+                   "R8_MTK_SET_INPUT_FALLBACK_FAILED graph_input_index=%d status=%d",
+                   graph_input_index, copy_status);
+      } else {
+        LITERT_LOG(LITERT_WARNING, "R8_MTK_FALLBACK_LOCK_FAILED index=%d",
+                   graph_input_index);
+      }
+    }
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Failed to set execution input from memory");
   }

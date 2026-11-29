@@ -31,6 +31,7 @@ class LiteRtDispatchDeviceContextT {
     NeuronMemory* neuron_memory;
     size_t size;
     size_t offset;
+    LiteRtTensorBuffer tensor_buffer;  // For temporary lock in setInput fallback.
   };
 
   ~LiteRtDispatchDeviceContextT();
@@ -69,7 +70,8 @@ class LiteRtDispatchDeviceContextT {
         : neuron_adapter_api_(neuron_adapter_api) {}
     ~NeuronMemoryRegistry();
     LiteRtTensorBufferHandle Register(NeuronMemory* neuron_memory, size_t size,
-                                      size_t offset);
+                                      size_t offset,
+                                      LiteRtTensorBuffer tensor_buffer);
     litert::Expected<void> Unregister(
         LiteRtTensorBufferHandle tensor_buffer_handle);
     litert::Expected<NeuronMemoryInfo*> Find(

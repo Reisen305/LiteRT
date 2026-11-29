@@ -115,8 +115,9 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
         return litert::Unexpected(kLiteRtStatusErrorRuntimeFailure,
                                   "Failed to create NeuronMemory from AHWB");
       }
-      return neuron_memory_registry_.Register(neuron_memory, tensor_buffer_size,
-                                              tensor_buffer_offset);
+      return neuron_memory_registry_.Register(
+          neuron_memory, tensor_buffer_size, tensor_buffer_offset,
+          tensor_buffer);
 #else
       (void)neuron_adapter_api_;
       return litert::Unexpected(
@@ -146,7 +147,8 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
                                   "Failed to create NeuronMemory from DMA-BUF");
       }
       return neuron_memory_registry_.Register(neuron_memory, tensor_buffer_size,
-                                              tensor_buffer_offset);
+                                              tensor_buffer_offset,
+                                              tensor_buffer);
       break;
 
     default:
@@ -167,7 +169,8 @@ LiteRtDispatchDeviceContextT::NeuronMemoryRegistry::~NeuronMemoryRegistry() {
 
 LiteRtTensorBufferHandle
 LiteRtDispatchDeviceContextT::NeuronMemoryRegistry::Register(
-    NeuronMemory* neuron_memory, size_t size, size_t offset) {
+    NeuronMemory* neuron_memory, size_t size, size_t offset,
+    LiteRtTensorBuffer tensor_buffer) {
   int dest_index = -1;
   for (auto i = 0; i < records_.size(); ++i) {
     if (!records_[i].neuron_memory) {
@@ -180,7 +183,7 @@ LiteRtDispatchDeviceContextT::NeuronMemoryRegistry::Register(
     records_.push_back({});
   }
   auto& dest = records_[dest_index];
-  dest = {neuron_memory, size, offset};
+  dest = {neuron_memory, size, offset, tensor_buffer};
   return dest_index;
 }
 
