@@ -19,27 +19,49 @@
 
 namespace {
 
-constexpr int kT2sLayers = 24;
-constexpr int kT2sCompactLength = 406;
-constexpr int kT2sHidden = 512;
+// Shape constants are only used by the legacy pre-manifest JNI entry point.
+constexpr int kLegacyT2sLayers = 24;
+constexpr int kLegacyT2sCompactLength = 342;
+constexpr int kLegacyT2sHidden = 512;
+constexpr int kLegacyTextCapacity = 48;
+constexpr int kLegacyReferRows = 1025;
+constexpr int kLegacyReferFrames = 392;
+constexpr int kLegacySvDim = 20480;
+constexpr int kLegacySemanticCapacity = 80;
+constexpr int kLegacyAudioSamples = 102400;
 
 struct VitsRunner {
   VitsRunner(litert::Environment env, litert::CompiledModel model,
              std::vector<litert::TensorBuffer> inputs,
-             std::vector<litert::TensorBuffer> outputs)
+             std::vector<litert::TensorBuffer> outputs, int text_capacity,
+             int refer_rows, int refer_frames, int sv_dim,
+             int semantic_capacity, int audio_samples)
       : env(std::move(env)), model(std::move(model)), inputs(std::move(inputs)),
-        outputs(std::move(outputs)) {}
+        outputs(std::move(outputs)), text_capacity(text_capacity),
+        refer_rows(refer_rows), refer_frames(refer_frames), sv_dim(sv_dim),
+        semantic_capacity(semantic_capacity), audio_samples(audio_samples) {}
 
   litert::Environment env;
   litert::CompiledModel model;
   std::vector<litert::TensorBuffer> inputs;
   std::vector<litert::TensorBuffer> outputs;
+  int text_capacity;
+  int refer_rows;
+  int refer_frames;
+  int sv_dim;
+  int semantic_capacity;
+  int audio_samples;
 };
 
 struct T2sRunner {
-  explicit T2sRunner(torch::jit::Module module) : module(std::move(module)) {}
+  T2sRunner(torch::jit::Module module, int layers, int compact_length, int hidden)
+      : module(std::move(module)), layers(layers), compact_length(compact_length),
+        hidden(hidden) {}
 
   torch::jit::Module module;
+  int layers;
+  int compact_length;
+  int hidden;
 };
 
 void Throw(JNIEnv* env, const char* message) {
@@ -71,15 +93,21 @@ T2sRunner* AsT2sRunner(jlong handle) {
   return reinterpret_cast<T2sRunner*>(handle);
 }
 
-c10::List<at::Tensor> MakeTensorList(JNIEnv* env, jfloatArray values) {
+c10::List<at::Tensor> MakeTensorList(JNIEnv* env, jfloatArray values,
+                                      int layers, int compact_length,
+                                      int hidden) {
   const jsize length = env->GetArrayLength(values);
+  const int64_t layer_size = static_cast<int64_t>(compact_length) * hidden;
+  if (length != layer_size * layers) {
+    Throw(env, "invalid T2S cache size");
+    return c10::List<at::Tensor>();
+  }
   std::vector<float> flat(length);
   env->GetFloatArrayRegion(values, 0, length, flat.data());
   c10::List<at::Tensor> result;
-  const int layer_size = kT2sCompactLength * kT2sHidden;
-  for (int layer = 0; layer < kT2sLayers; ++layer) {
+  for (int layer = 0; layer < layers; ++layer) {
     result.push_back(torch::from_blob(flat.data() + layer * layer_size,
-                                      {1, kT2sCompactLength, kT2sHidden},
+                                      {1, compact_length, hidden},
                                       torch::kFloat32)
                          .clone());
   }
@@ -90,12 +118,20 @@ c10::List<at::Tensor> MakeTensorList(JNIEnv* env, jfloatArray values) {
 
 extern "C" {
 
-JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreate(
-    JNIEnv* env, jobject, jstring model_path, jstring library_dir) {
+JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpec(
+    JNIEnv* env, jobject, jstring model_path, jstring library_dir,
+    jint text_capacity, jint refer_rows, jint refer_frames, jint sv_dim,
+    jint semantic_capacity, jint audio_samples) {
+  if (text_capacity <= 0 || refer_rows <= 0 || refer_frames <= 0 ||
+      sv_dim <= 0 || semantic_capacity <= 0 || audio_samples <= 0) {
+    Throw(env, "invalid VITS shape from manifest");
+    return 0;
+  }
   const std::string model = JString(env, model_path);
   std::string dir = JString(env, library_dir);
   Dl_info self_info{};
-  if (dladdr(reinterpret_cast<void*>(&Java_ai_gsv_mobile_GsvVitsNative_nativeCreate),
+  if (dladdr(reinterpret_cast<void*>(
+                 &Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpec),
              &self_info) != 0 &&
       self_info.dli_fname != nullptr) {
     const std::string self_path(self_info.dli_fname);
@@ -136,9 +172,20 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreate(
     return 0;
   }
 
-  return reinterpret_cast<jlong>(
-      new VitsRunner(std::move(*created_env), std::move(*compiled),
-                     std::move(*inputs), std::move(*outputs)));
+  return reinterpret_cast<jlong>(new VitsRunner(
+      std::move(*created_env), std::move(*compiled), std::move(*inputs),
+      std::move(*outputs), static_cast<int>(text_capacity),
+      static_cast<int>(refer_rows), static_cast<int>(refer_frames),
+      static_cast<int>(sv_dim), static_cast<int>(semantic_capacity),
+      static_cast<int>(audio_samples)));
+}
+
+JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreate(
+    JNIEnv* env, jobject self, jstring model_path, jstring library_dir) {
+  return Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpec(
+      env, self, model_path, library_dir, kLegacyTextCapacity, kLegacyReferRows,
+      kLegacyReferFrames, kLegacySvDim, kLegacySemanticCapacity,
+      kLegacyAudioSamples);
 }
 
 JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRun(
@@ -151,10 +198,21 @@ JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRun(
     return;
   }
 
-  std::vector<int32_t> sem(80), txt(48);
-  env->GetIntArrayRegion(semantic, 0, sem.size(), sem.data());
+  const jsize sem_len = env->GetArrayLength(semantic);
+  if (sem_len < 1 || sem_len > runner->semantic_capacity ||
+      env->GetArrayLength(text) != runner->text_capacity ||
+      env->GetArrayLength(refer) != runner->refer_rows * runner->refer_frames ||
+      env->GetArrayLength(sv) != runner->sv_dim ||
+      env->GetArrayLength(mask) != runner->refer_frames ||
+      env->GetArrayLength(output) != runner->audio_samples) {
+    Throw(env, "invalid VITS buffer size for manifest shape");
+    return;
+  }
+  std::vector<int32_t> sem(sem_len), txt(runner->text_capacity);
+  env->GetIntArrayRegion(semantic, 0, sem_len, sem.data());
   env->GetIntArrayRegion(text, 0, txt.size(), txt.data());
-  std::vector<float> ref(1025 * 392), emb(20480), msk(392);
+  std::vector<float> ref(runner->refer_rows * runner->refer_frames),
+      emb(runner->sv_dim), msk(runner->refer_frames);
   env->GetFloatArrayRegion(refer, 0, ref.size(), ref.data());
   env->GetFloatArrayRegion(sv, 0, emb.size(), emb.data());
   env->GetFloatArrayRegion(mask, 0, msk.size(), msk.data());
@@ -165,7 +223,11 @@ JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRun(
   ThrowIfError(env, runner->inputs[3].Write(absl::MakeConstSpan(emb)));
   ThrowIfError(env, runner->inputs[4].Write(absl::MakeConstSpan(msk)));
   if (runner->inputs.size() > 5 && semantic_mask != nullptr) {
-    std::vector<float> sem_msk(80);
+    if (env->GetArrayLength(semantic_mask) != runner->semantic_capacity) {
+      Throw(env, "invalid VITS semantic mask size");
+      return;
+    }
+    std::vector<float> sem_msk(runner->semantic_capacity);
     env->GetFloatArrayRegion(semantic_mask, 0, sem_msk.size(), sem_msk.data());
     ThrowIfError(env, runner->inputs[5].Write(absl::MakeConstSpan(sem_msk)));
   }
@@ -175,11 +237,10 @@ JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRun(
                                       absl::MakeConstSpan(runner->outputs)));
   if (env->ExceptionCheck()) return;
 
-  const jsize out_len = env->GetArrayLength(output);
-  std::vector<float> audio(out_len);
+  std::vector<float> audio(runner->audio_samples);
   ThrowIfError(env, runner->outputs[0].Read(absl::MakeSpan(audio)));
   if (env->ExceptionCheck()) return;
-  env->SetFloatArrayRegion(output, 0, out_len, audio.data());
+  env->SetFloatArrayRegion(output, 0, runner->audio_samples, audio.data());
 }
 
 JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeBenchmark(
@@ -191,10 +252,20 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeBenchmark(
     return 0;
   }
 
-  std::vector<int32_t> sem(80), txt(48);
-  env->GetIntArrayRegion(semantic, 0, sem.size(), sem.data());
+  const jsize sem_len = env->GetArrayLength(semantic);
+  if (sem_len < 1 || sem_len > runner->semantic_capacity ||
+      env->GetArrayLength(text) != runner->text_capacity ||
+      env->GetArrayLength(refer) != runner->refer_rows * runner->refer_frames ||
+      env->GetArrayLength(sv) != runner->sv_dim ||
+      env->GetArrayLength(mask) != runner->refer_frames) {
+    Throw(env, "invalid VITS buffer size for manifest shape");
+    return 0;
+  }
+  std::vector<int32_t> sem(sem_len), txt(runner->text_capacity);
+  env->GetIntArrayRegion(semantic, 0, sem_len, sem.data());
   env->GetIntArrayRegion(text, 0, txt.size(), txt.data());
-  std::vector<float> ref(1025 * 392), emb(20480), msk(392);
+  std::vector<float> ref(runner->refer_rows * runner->refer_frames),
+      emb(runner->sv_dim), msk(runner->refer_frames);
   env->GetFloatArrayRegion(refer, 0, ref.size(), ref.data());
   env->GetFloatArrayRegion(sv, 0, emb.size(), emb.data());
   env->GetFloatArrayRegion(mask, 0, msk.size(), msk.data());
@@ -206,7 +277,7 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeBenchmark(
   ThrowIfError(env, runner->inputs[4].Write(absl::MakeConstSpan(msk)));
   if (env->ExceptionCheck()) return 0;
 
-  std::vector<float> audio(102400);
+  std::vector<float> audio(runner->audio_samples);
   const int count = runs < 1 ? 1 : (runs > 20 ? 20 : runs);
   for (int i = 0; i < count; ++i) {
     ThrowIfError(env, runner->model.Run(absl::MakeConstSpan(runner->inputs),
@@ -218,16 +289,30 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeBenchmark(
   return count;
 }
 
-JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateT2s(
-    JNIEnv* env, jobject, jstring module_path) {
+JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateT2sWithSpec(
+    JNIEnv* env, jobject, jstring module_path, jint layers,
+    jint compact_length, jint hidden) {
+  if (layers <= 0 || compact_length <= 0 || hidden <= 0) {
+    Throw(env, "invalid T2S shape from manifest");
+    return 0;
+  }
   try {
     auto module = torch::jit::load(JString(env, module_path));
     module.eval();
-    return reinterpret_cast<jlong>(new T2sRunner(std::move(module)));
+    return reinterpret_cast<jlong>(new T2sRunner(
+        std::move(module), static_cast<int>(layers),
+        static_cast<int>(compact_length), static_cast<int>(hidden)));
   } catch (const std::exception& error) {
     Throw(env, error.what());
     return 0;
   }
+}
+
+JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateT2s(
+    JNIEnv* env, jobject self, jstring module_path) {
+  return Java_ai_gsv_mobile_GsvVitsNative_nativeCreateT2sWithSpec(
+      env, self, module_path, kLegacyT2sLayers, kLegacyT2sCompactLength,
+      kLegacyT2sHidden);
 }
 
 JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2s(
@@ -246,8 +331,7 @@ JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2s(
       Throw(env, "invalid T2S y sequence");
       return 0;
     }
-    const jsize flat_len =
-        kT2sLayers * kT2sCompactLength * kT2sHidden;
+    const jsize flat_len = runner->layers * runner->compact_length * runner->hidden;
     if (env->GetArrayLength(key_flat) != flat_len ||
         env->GetArrayLength(value_flat) != flat_len) {
       Throw(env, "invalid T2S cache size");
@@ -261,8 +345,12 @@ JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2s(
     auto xy_pos = runner->module
                       .run_method("token_position", y_values.back(), prompt_len)
                       .toTensor();
-    auto key_list = MakeTensorList(env, key_flat);
-    auto value_list = MakeTensorList(env, value_flat);
+    auto key_list = MakeTensorList(
+        env, key_flat, runner->layers, runner->compact_length, runner->hidden);
+    if (env->ExceptionCheck()) return 0;
+    auto value_list = MakeTensorList(
+        env, value_flat, runner->layers, runner->compact_length, runner->hidden);
+    if (env->ExceptionCheck()) return 0;
 
     std::vector<int32_t> tokens;
     const int steps = max_steps < 1 ? 0 : max_steps;
@@ -295,6 +383,19 @@ JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2s(
     Throw(env, error.what());
     return 0;
   }
+}
+
+JNIEXPORT jstring JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeLibraryPath(
+    JNIEnv* env, jobject) {
+  Dl_info self_info{};
+  if (dladdr(reinterpret_cast<void*>(
+                 &Java_ai_gsv_mobile_GsvVitsNative_nativeLibraryPath),
+             &self_info) == 0 ||
+      self_info.dli_fname == nullptr) {
+    Throw(env, "could not locate the loaded JNI library");
+    return nullptr;
+  }
+  return env->NewStringUTF(self_info.dli_fname);
 }
 
 JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeDestroyT2s(
