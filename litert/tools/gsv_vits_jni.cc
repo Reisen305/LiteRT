@@ -4,7 +4,10 @@
 
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
+#include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -83,6 +86,26 @@ struct T2sRunner {
   int hidden;
 };
 
+struct T2sStepRunner {
+  T2sStepRunner(litert::Environment env, litert::CompiledModel model,
+                std::vector<litert::TensorBuffer> inputs,
+                std::vector<litert::TensorBuffer> outputs, int layers,
+                int compact_length, int cache_length, int hidden)
+      : env(std::move(env)), model(std::move(model)), inputs(std::move(inputs)),
+        outputs(std::move(outputs)), layers(layers),
+        compact_length(compact_length), cache_length(cache_length),
+        hidden(hidden) {}
+
+  litert::Environment env;
+  litert::CompiledModel model;
+  std::vector<litert::TensorBuffer> inputs;
+  std::vector<litert::TensorBuffer> outputs;
+  int layers;
+  int compact_length;
+  int cache_length;
+  int hidden;
+};
+
 void Throw(JNIEnv* env, const char* message) {
   jclass cls = env->FindClass("java/lang/RuntimeException");
   if (cls != nullptr) env->ThrowNew(cls, message);
@@ -110,6 +133,10 @@ VitsRunner* AsRunner(jlong handle) {
 
 T2sRunner* AsT2sRunner(jlong handle) {
   return reinterpret_cast<T2sRunner*>(handle);
+}
+
+T2sStepRunner* AsT2sStepRunner(jlong handle) {
+  return reinterpret_cast<T2sStepRunner*>(handle);
 }
 
 TfLiteRunner* AsTfLiteRunner(jlong handle) {
@@ -262,7 +289,7 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpecEx(
   litert::HwAcceleratorSet accelerators =
       mode == 0
           ? (litert::HwAccelerators::kNpu | litert::HwAccelerators::kCpu)
-          : (mode == 7
+          : ((mode == 7 || mode == 8)
                  ? (litert::HwAccelerators::kGpu | litert::HwAccelerators::kCpu)
                  : litert::HwAcceleratorSet(litert::HwAccelerators::kCpu));
   auto status = options->SetHardwareAccelerators(accelerators);
@@ -279,7 +306,7 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpecEx(
     if (env->ExceptionCheck()) return 0;
   }
 
-  if (mode >= 3 && mode != 7) {
+  if (mode >= 3 && mode != 7 && mode != 8) {
     auto compiled_no_shape = litert::CompiledModel::Create(*created_env, model, *options);
     ThrowIfError(env, compiled_no_shape);
     if (env->ExceptionCheck()) return 0;
@@ -563,6 +590,48 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeBenchmark(
   return count;
 }
 
+JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateT2sStep(
+    JNIEnv* env, jobject, jstring model_path, jint layers,
+    jint compact_length, jint cache_length, jint hidden, jint num_threads,
+    jint kernel_mode) {
+  if (layers <= 0 || compact_length <= 0 || cache_length <= compact_length ||
+      hidden <= 0 || num_threads <= 0) {
+    Throw(env, "invalid T2S step shape");
+    return 0;
+  }
+  auto created_env = litert::Environment::Create(
+      litert::EnvironmentOptions(absl::MakeConstSpan(
+          std::vector<litert::EnvironmentOptions::Option>{})));
+  ThrowIfError(env, created_env);
+  if (env->ExceptionCheck()) return 0;
+  auto options = litert::Options::Create();
+  ThrowIfError(env, options);
+  if (env->ExceptionCheck()) return 0;
+  ThrowIfError(env, options->SetHardwareAccelerators(litert::HwAccelerators::kCpu));
+  auto cpu_options = options->GetCpuOptions();
+  ThrowIfError(env, cpu_options);
+  ThrowIfError(env, cpu_options->SetNumThreads(num_threads));
+  ThrowIfError(env, cpu_options->SetKernelMode(
+                        static_cast<LiteRtCpuKernelMode>(kernel_mode)));
+  if (env->ExceptionCheck()) return 0;
+
+  auto compiled = litert::CompiledModel::Create(
+      *created_env, JString(env, model_path), *options);
+  ThrowIfError(env, compiled);
+  if (env->ExceptionCheck()) return 0;
+  auto inputs = compiled->CreateInputBuffers();
+  auto outputs = compiled->CreateOutputBuffers();
+  ThrowIfError(env, inputs);
+  ThrowIfError(env, outputs);
+  if (inputs->size() != 6 || outputs->size() != 3) {
+    Throw(env, "unexpected T2S step signature");
+    return 0;
+  }
+  return reinterpret_cast<jlong>(new T2sStepRunner(
+      std::move(*created_env), std::move(*compiled), std::move(*inputs),
+      std::move(*outputs), layers, compact_length, cache_length, hidden));
+}
+
 JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateT2sWithSpec(
     JNIEnv* env, jobject, jstring module_path, jint layers,
     jint compact_length, jint hidden) {
@@ -587,6 +656,186 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateT2s(
   return Java_ai_gsv_mobile_GsvVitsNative_nativeCreateT2sWithSpec(
       env, self, module_path, kLegacyT2sLayers, kLegacyT2sCompactLength,
       kLegacyT2sHidden);
+}
+
+namespace {
+
+std::vector<float> ApplyRepetitionPenalty(
+    const std::vector<float>& logits, const std::vector<int64_t>& previous,
+    float repetition_penalty) {
+  std::vector<float> values = logits;
+  std::vector<bool> visited(logits.size(), false);
+  for (int64_t token : previous) {
+    const size_t i = static_cast<size_t>(token);
+    if (i < values.size() && !visited[i]) {
+      visited[i] = true;
+      values[i] = values[i] < 0 ? values[i] * repetition_penalty
+                                : values[i] / repetition_penalty;
+    }
+  }
+  return values;
+}
+
+int SampleToken(const std::vector<float>& logits, size_t vocab_limit,
+                const std::vector<int64_t>& previous, int top_k,
+                float temperature, float top_p, float repetition_penalty,
+                int eos, std::mt19937* rng) {
+  std::vector<float> values =
+      ApplyRepetitionPenalty(logits, previous, repetition_penalty);
+  values.resize(vocab_limit);
+  std::vector<int> order(values.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int a, int b) {
+    return values[a] > values[b];
+  });
+  size_t keep = values.size();
+  if (top_p < 1.0f) {
+    const float max_logit = values[order[0]];
+    float sum = 0.0f;
+    for (size_t i = 0; i < values.size(); ++i) {
+      sum += std::exp(values[order[i]] - max_logit);
+    }
+    float cumulative = 0.0f;
+    keep = values.size();
+    for (size_t i = 0; i < values.size(); ++i) {
+      cumulative += std::exp(values[order[i]] - max_logit) / sum;
+      if (cumulative > top_p) {
+        keep = std::max<size_t>(1, i);
+        break;
+      }
+    }
+  }
+  if (top_k > 0) keep = std::min(keep, static_cast<size_t>(top_k));
+  const float max_logit = values[order[0]];
+  std::exponential_distribution<float> exponential(1.0f);
+  float best_score = -std::numeric_limits<float>::infinity();
+  int best = order[0];
+  for (size_t i = 0; i < keep; ++i) {
+    const int index = order[i];
+    const float probability =
+        std::exp((values[index] - max_logit) / std::max(temperature, 1e-5f));
+    const float score = probability / std::max(exponential(*rng), 1e-8f);
+    if (score > best_score) {
+      best_score = score;
+      best = index;
+    }
+  }
+  return best;
+}
+
+}  // namespace
+
+JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2sStep(
+    JNIEnv* env, jobject, jlong handle, jlongArray y_values_array,
+    jfloatArray key_flat, jfloatArray value_flat, jint top_k,
+    jfloat temperature, jfloat top_p, jfloat repetition_penalty,
+    jint max_steps, jint eos, jint seed, jintArray generated) {
+  auto* runner = AsT2sStepRunner(handle);
+  if (runner == nullptr) {
+    Throw(env, "null T2S step runner");
+    return 0;
+  }
+  const jsize y_len = env->GetArrayLength(y_values_array) - 1;
+  if (y_len < 0) {
+    Throw(env, "invalid T2S y sequence");
+    return 0;
+  }
+  const size_t per_layer = static_cast<size_t>(runner->compact_length) *
+                           static_cast<size_t>(runner->hidden);
+  const size_t cache_floats = static_cast<size_t>(runner->layers) *
+                              static_cast<size_t>(runner->cache_length) *
+                              static_cast<size_t>(runner->hidden);
+  if (env->GetArrayLength(key_flat) != per_layer * runner->layers ||
+      env->GetArrayLength(value_flat) != per_layer * runner->layers) {
+    Throw(env, "invalid T2S cache size");
+    return 0;
+  }
+  std::vector<int64_t> y_values(y_len + 1);
+  env->GetLongArrayRegion(y_values_array, 0, y_len + 1, y_values.data());
+  std::vector<float> k_cache(cache_floats, 0.0f);
+  std::vector<float> v_cache(cache_floats, 0.0f);
+  std::vector<float> initial(per_layer * runner->layers);
+  env->GetFloatArrayRegion(key_flat, 0, initial.size(), initial.data());
+  for (int layer = 0; layer < runner->layers; ++layer) {
+    std::copy(initial.begin() + layer * per_layer,
+              initial.begin() + (layer + 1) * per_layer,
+              k_cache.begin() + layer * cache_floats / runner->layers);
+  }
+  env->GetFloatArrayRegion(value_flat, 0, initial.size(), initial.data());
+  for (int layer = 0; layer < runner->layers; ++layer) {
+    std::copy(initial.begin() + layer * per_layer,
+              initial.begin() + (layer + 1) * per_layer,
+              v_cache.begin() + layer * cache_floats / runner->layers);
+  }
+
+  std::vector<float> write_mask(runner->cache_length, 0.0f);
+  std::vector<float> attention_bias(runner->cache_length, -10000.0f);
+  std::vector<float> logits(1025);
+  std::vector<float> new_keys(static_cast<size_t>(runner->layers) *
+                              runner->hidden);
+  std::vector<float> new_values(new_keys.size());
+  std::vector<int32_t> tokens;
+  std::mt19937 rng(static_cast<uint32_t>(seed));
+  const int steps = std::min(max_steps, runner->cache_length - runner->compact_length);
+
+  for (int idx = 1; idx <= steps; ++idx) {
+    const int position = runner->compact_length + idx - 1;
+    std::fill(write_mask.begin(), write_mask.end(), 0.0f);
+    write_mask[position] = 1.0f;
+    for (int i = 0; i <= position; ++i) attention_bias[i] = 0.0f;
+    for (int i = position + 1; i < runner->cache_length; ++i) {
+      attention_bias[i] = -10000.0f;
+    }
+
+    const int32_t last_token = static_cast<int32_t>(y_values.back());
+    const int32_t position_index = static_cast<int32_t>(y_len + idx - 1);
+    ThrowIfError(env, runner->inputs[0].Write(absl::MakeConstSpan(&last_token, 1)));
+    ThrowIfError(env, runner->inputs[1].Write(absl::MakeConstSpan(&position_index, 1)));
+    ThrowIfError(env, runner->inputs[2].Write(absl::MakeConstSpan(k_cache.data(), k_cache.size())));
+    ThrowIfError(env, runner->inputs[3].Write(absl::MakeConstSpan(v_cache.data(), v_cache.size())));
+    ThrowIfError(env, runner->inputs[4].Write(absl::MakeConstSpan(write_mask.data(), write_mask.size())));
+    ThrowIfError(env, runner->inputs[5].Write(absl::MakeConstSpan(attention_bias.data(), attention_bias.size())));
+    if (env->ExceptionCheck()) return 0;
+    ThrowIfError(env, runner->model.Run(runner->inputs, runner->outputs));
+    if (env->ExceptionCheck()) return 0;
+    ThrowIfError(env, runner->outputs[0].Read(absl::MakeSpan(logits.data(), logits.size())));
+    ThrowIfError(env, runner->outputs[1].Read(absl::MakeSpan(new_keys.data(), new_keys.size())));
+    ThrowIfError(env, runner->outputs[2].Read(absl::MakeSpan(new_values.data(), new_values.size())));
+    if (env->ExceptionCheck()) return 0;
+
+    for (int layer = 0; layer < runner->layers; ++layer) {
+      const size_t layer_size = cache_floats / runner->layers;
+      const size_t offset = static_cast<size_t>(layer) * layer_size +
+                            static_cast<size_t>(position) * runner->hidden;
+      std::copy(new_keys.begin() + static_cast<size_t>(layer) * runner->hidden,
+                new_keys.begin() + static_cast<size_t>(layer + 1) * runner->hidden,
+                k_cache.begin() + offset);
+      std::copy(new_values.begin() + static_cast<size_t>(layer) * runner->hidden,
+                new_values.begin() + static_cast<size_t>(layer + 1) * runner->hidden,
+                v_cache.begin() + offset);
+    }
+
+    const size_t vocab_limit = idx < 11 ? logits.size() - 1 : logits.size();
+    const std::vector<float> penalized_logits = ApplyRepetitionPenalty(
+        logits, y_values, repetition_penalty);
+    const int argmax_token = static_cast<int>(
+        std::max_element(penalized_logits.begin(),
+                         penalized_logits.begin() + vocab_limit) -
+        penalized_logits.begin());
+    if (argmax_token == eos) break;
+    const int token = SampleToken(logits, vocab_limit, y_values, top_k,
+                                  temperature, top_p, repetition_penalty, eos,
+                                  &rng);
+    if (token == eos) break;
+    tokens.push_back(static_cast<int32_t>(token));
+    y_values.push_back(token);
+  }
+
+  const jsize capacity = env->GetArrayLength(generated);
+  const jsize count = static_cast<jsize>(
+      tokens.size() < static_cast<size_t>(capacity) ? tokens.size() : capacity);
+  if (count > 0) env->SetIntArrayRegion(generated, 0, count, tokens.data());
+  return count;
 }
 
 JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2s(
@@ -675,6 +924,11 @@ JNIEXPORT jstring JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeLibraryPath(
 JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeDestroyT2s(
     JNIEnv*, jobject, jlong handle) {
   delete AsT2sRunner(handle);
+}
+
+JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeDestroyT2sStep(
+    JNIEnv*, jobject, jlong handle) {
+  delete AsT2sStepRunner(handle);
 }
 
 JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeDestroy(
