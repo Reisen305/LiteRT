@@ -165,6 +165,7 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpec(
   std::vector<litert::EnvironmentOptions::Option> env_options = {
       {litert::EnvironmentOptions::Tag::kDispatchLibraryDir, dir.c_str()},
       {litert::EnvironmentOptions::Tag::kCompilerPluginLibraryDir, dir.c_str()},
+      {litert::EnvironmentOptions::Tag::kRuntimeLibraryDir, dir.c_str()},
   };
   auto created_env = litert::Environment::Create(
       litert::EnvironmentOptions(absl::MakeConstSpan(env_options)));
@@ -248,6 +249,7 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpecEx(
   std::vector<litert::EnvironmentOptions::Option> env_options = {
       {litert::EnvironmentOptions::Tag::kDispatchLibraryDir, dir.c_str()},
       {litert::EnvironmentOptions::Tag::kCompilerPluginLibraryDir, dir.c_str()},
+      {litert::EnvironmentOptions::Tag::kRuntimeLibraryDir, dir.c_str()},
   };
   auto created_env = litert::Environment::Create(
       litert::EnvironmentOptions(absl::MakeConstSpan(env_options)));
@@ -260,7 +262,9 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpecEx(
   litert::HwAcceleratorSet accelerators =
       mode == 0
           ? (litert::HwAccelerators::kNpu | litert::HwAccelerators::kCpu)
-          : litert::HwAcceleratorSet(litert::HwAccelerators::kCpu);
+          : (mode == 7
+                 ? (litert::HwAccelerators::kGpu | litert::HwAccelerators::kCpu)
+                 : litert::HwAcceleratorSet(litert::HwAccelerators::kCpu));
   auto status = options->SetHardwareAccelerators(accelerators);
   ThrowIfError(env, status);
   if (env->ExceptionCheck()) return 0;
@@ -275,7 +279,7 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpecEx(
     if (env->ExceptionCheck()) return 0;
   }
 
-  if (mode >= 3) {
+  if (mode >= 3 && mode != 7) {
     auto compiled_no_shape = litert::CompiledModel::Create(*created_env, model, *options);
     ThrowIfError(env, compiled_no_shape);
     if (env->ExceptionCheck()) return 0;
