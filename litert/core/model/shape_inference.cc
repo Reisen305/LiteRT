@@ -817,6 +817,21 @@ Expected<LiteRtSubgraph> ShapeInferenceEngine::ApplyInputShapes(
       t->SetType(type);
     }
     if (failing_op != nullptr) {
+      int failing_index = -1;
+      for (int i = 0; i < static_cast<int>(subgraph->Ops().size()); ++i) {
+        if (subgraph->Ops()[i] == failing_op) {
+          failing_index = i;
+          break;
+        }
+      }
+      std::string input_names;
+      for (int i = 0; i < failing_op->Inputs().size(); ++i) {
+        if (i != 0) absl::StrAppend(&input_names, ",");
+        absl::StrAppend(&input_names, failing_op->Inputs().at(i)->Name());
+      }
+      LITERT_LOG(LITERT_WARNING,
+                 "R8_SHAPE_FAIL op_index=%d code=%d inputs=%s", failing_index,
+                 static_cast<int>(failing_op->OpCode()), input_names.c_str());
       if (failing_op->OpCode() == kLiteRtOpCodeTflCustom) {
         if (auto custom_code = failing_op->CustomCode();
             custom_code.HasValue()) {

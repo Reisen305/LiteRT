@@ -15,7 +15,9 @@
 #include "litert/cc/litert_environment.h"
 #include "litert/cc/litert_environment_options.h"
 #include "litert/cc/litert_options.h"
+#include "litert/cc/options/litert_cpu_options.h"
 #include "litert/cc/litert_tensor_buffer.h"
+#include "tflite/c/c_api.h"
 
 namespace {
 
@@ -45,6 +47,23 @@ struct VitsRunner {
   litert::CompiledModel model;
   std::vector<litert::TensorBuffer> inputs;
   std::vector<litert::TensorBuffer> outputs;
+  int text_capacity;
+  int refer_rows;
+  int refer_frames;
+  int sv_dim;
+  int semantic_capacity;
+  int audio_samples;
+};
+
+struct TfLiteRunner {
+  TfLiteRunner(TfLiteInterpreter* interpreter, int text_capacity,
+               int refer_rows, int refer_frames, int sv_dim,
+               int semantic_capacity, int audio_samples)
+      : interpreter(interpreter), text_capacity(text_capacity),
+        refer_rows(refer_rows), refer_frames(refer_frames), sv_dim(sv_dim),
+        semantic_capacity(semantic_capacity), audio_samples(audio_samples) {}
+
+  TfLiteInterpreter* interpreter;
   int text_capacity;
   int refer_rows;
   int refer_frames;
@@ -91,6 +110,10 @@ VitsRunner* AsRunner(jlong handle) {
 
 T2sRunner* AsT2sRunner(jlong handle) {
   return reinterpret_cast<T2sRunner*>(handle);
+}
+
+TfLiteRunner* AsTfLiteRunner(jlong handle) {
+  return reinterpret_cast<TfLiteRunner*>(handle);
 }
 
 c10::List<at::Tensor> MakeTensorList(JNIEnv* env, jfloatArray values,
@@ -156,6 +179,27 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpec(
   ThrowIfError(env, status);
   if (env->ExceptionCheck()) return 0;
 
+  auto compiler_options = options->GetCompilerOptions();
+  ThrowIfError(env, compiler_options);
+  if (env->ExceptionCheck()) return 0;
+  const int32_t semantic_shape[] = {1, 1, semantic_capacity};
+  const int32_t text_shape[] = {1, text_capacity};
+  const int32_t refer_shape[] = {1, refer_rows, refer_frames};
+  const int32_t sv_shape[] = {1, sv_dim};
+  const int32_t mask_shape[] = {1, 1, refer_frames};
+  ThrowIfError(env,
+               compiler_options->AddPositionalInputShape(
+                   absl::MakeConstSpan(semantic_shape)));
+  ThrowIfError(env, compiler_options->AddPositionalInputShape(
+                        absl::MakeConstSpan(text_shape)));
+  ThrowIfError(env, compiler_options->AddPositionalInputShape(
+                        absl::MakeConstSpan(refer_shape)));
+  ThrowIfError(env, compiler_options->AddPositionalInputShape(
+                        absl::MakeConstSpan(sv_shape)));
+  ThrowIfError(env, compiler_options->AddPositionalInputShape(
+                        absl::MakeConstSpan(mask_shape)));
+  if (env->ExceptionCheck()) return 0;
+
   auto compiled = litert::CompiledModel::Create(*created_env, model, *options);
   ThrowIfError(env, compiled);
   if (env->ExceptionCheck()) return 0;
@@ -178,6 +222,232 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpec(
       static_cast<int>(refer_rows), static_cast<int>(refer_frames),
       static_cast<int>(sv_dim), static_cast<int>(semantic_capacity),
       static_cast<int>(audio_samples)));
+}
+
+JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpecEx(
+    JNIEnv* env, jobject, jstring model_path, jstring library_dir,
+    jint text_capacity, jint refer_rows, jint refer_frames, jint sv_dim,
+    jint semantic_capacity, jint audio_samples, jint mode) {
+  if (text_capacity <= 0 || refer_rows <= 0 || refer_frames <= 0 ||
+      sv_dim <= 0 || semantic_capacity <= 0 || audio_samples <= 0) {
+    Throw(env, "invalid VITS shape from manifest");
+    return 0;
+  }
+  const std::string model = JString(env, model_path);
+  std::string dir = JString(env, library_dir);
+  Dl_info self_info{};
+  if (dladdr(reinterpret_cast<void*>(
+                 &Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpecEx),
+             &self_info) != 0 &&
+      self_info.dli_fname != nullptr) {
+    const std::string self_path(self_info.dli_fname);
+    const auto slash = self_path.rfind('/');
+    if (slash != std::string::npos) dir = self_path.substr(0, slash);
+  }
+
+  std::vector<litert::EnvironmentOptions::Option> env_options = {
+      {litert::EnvironmentOptions::Tag::kDispatchLibraryDir, dir.c_str()},
+      {litert::EnvironmentOptions::Tag::kCompilerPluginLibraryDir, dir.c_str()},
+  };
+  auto created_env = litert::Environment::Create(
+      litert::EnvironmentOptions(absl::MakeConstSpan(env_options)));
+  ThrowIfError(env, created_env);
+  if (env->ExceptionCheck()) return 0;
+
+  auto options = litert::Options::Create();
+  ThrowIfError(env, options);
+  if (env->ExceptionCheck()) return 0;
+  litert::HwAcceleratorSet accelerators =
+      mode == 0
+          ? (litert::HwAccelerators::kNpu | litert::HwAccelerators::kCpu)
+          : litert::HwAcceleratorSet(litert::HwAccelerators::kCpu);
+  auto status = options->SetHardwareAccelerators(accelerators);
+  ThrowIfError(env, status);
+  if (env->ExceptionCheck()) return 0;
+
+  if (mode == 1 || mode == 2 || mode == 4 || mode == 5) {
+    auto cpu_options = options->GetCpuOptions();
+    ThrowIfError(env, cpu_options);
+    auto kernel_status = cpu_options->SetKernelMode(
+        (mode == 1 || mode == 4) ? kLiteRtCpuKernelModeBuiltin
+                                 : kLiteRtCpuKernelModeReference);
+    ThrowIfError(env, kernel_status);
+    if (env->ExceptionCheck()) return 0;
+  }
+
+  if (mode >= 3) {
+    auto compiled_no_shape = litert::CompiledModel::Create(*created_env, model, *options);
+    ThrowIfError(env, compiled_no_shape);
+    if (env->ExceptionCheck()) return 0;
+    auto inputs = compiled_no_shape->CreateInputBuffers();
+    ThrowIfError(env, inputs);
+    if (env->ExceptionCheck()) return 0;
+    auto outputs = compiled_no_shape->CreateOutputBuffers();
+    ThrowIfError(env, outputs);
+    if (env->ExceptionCheck()) return 0;
+    if ((inputs->size() != 5 && inputs->size() != 6) || outputs->size() != 1) {
+      Throw(env, "unexpected VITS signature");
+      return 0;
+    }
+    return reinterpret_cast<jlong>(new VitsRunner(
+        std::move(*created_env), std::move(*compiled_no_shape),
+        std::move(*inputs), std::move(*outputs), static_cast<int>(text_capacity),
+        static_cast<int>(refer_rows), static_cast<int>(refer_frames),
+        static_cast<int>(sv_dim), static_cast<int>(semantic_capacity),
+        static_cast<int>(audio_samples)));
+  }
+
+  auto compiler_options = options->GetCompilerOptions();
+  ThrowIfError(env, compiler_options);
+  if (env->ExceptionCheck()) return 0;
+  const int32_t semantic_shape[] = {1, 1, semantic_capacity};
+  const int32_t text_shape[] = {1, text_capacity};
+  const int32_t refer_shape[] = {1, refer_rows, refer_frames};
+  const int32_t sv_shape[] = {1, sv_dim};
+  const int32_t mask_shape[] = {1, 1, refer_frames};
+  ThrowIfError(env,
+               compiler_options->AddPositionalInputShape(
+                   absl::MakeConstSpan(semantic_shape)));
+  ThrowIfError(env, compiler_options->AddPositionalInputShape(
+                        absl::MakeConstSpan(text_shape)));
+  ThrowIfError(env, compiler_options->AddPositionalInputShape(
+                        absl::MakeConstSpan(refer_shape)));
+  ThrowIfError(env, compiler_options->AddPositionalInputShape(
+                        absl::MakeConstSpan(sv_shape)));
+  ThrowIfError(env, compiler_options->AddPositionalInputShape(
+                        absl::MakeConstSpan(mask_shape)));
+  if (env->ExceptionCheck()) return 0;
+
+  auto compiled = litert::CompiledModel::Create(*created_env, model, *options);
+  ThrowIfError(env, compiled);
+  if (env->ExceptionCheck()) return 0;
+
+  auto inputs = compiled->CreateInputBuffers();
+  ThrowIfError(env, inputs);
+  if (env->ExceptionCheck()) return 0;
+  auto outputs = compiled->CreateOutputBuffers();
+  ThrowIfError(env, outputs);
+  if (env->ExceptionCheck()) return 0;
+  if ((inputs->size() != 5 && inputs->size() != 6) || outputs->size() != 1) {
+    Throw(env, "unexpected VITS signature");
+    return 0;
+  }
+
+  return reinterpret_cast<jlong>(new VitsRunner(
+      std::move(*created_env), std::move(*compiled), std::move(*inputs),
+      std::move(*outputs), static_cast<int>(text_capacity),
+      static_cast<int>(refer_rows), static_cast<int>(refer_frames),
+      static_cast<int>(sv_dim), static_cast<int>(semantic_capacity),
+      static_cast<int>(audio_samples)));
+}
+
+JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateTfLite(
+    JNIEnv* env, jobject, jstring model_path, jint text_capacity,
+    jint refer_rows, jint refer_frames, jint sv_dim, jint semantic_capacity,
+    jint audio_samples) {
+  const std::string model = JString(env, model_path);
+  TfLiteModel* tflite_model = TfLiteModelCreateFromFile(model.c_str());
+  if (tflite_model == nullptr) {
+    Throw(env, "failed to load TFLite model");
+    return 0;
+  }
+  TfLiteInterpreterOptions* options = TfLiteInterpreterOptionsCreate();
+  TfLiteInterpreterOptionsSetNumThreads(options, 4);
+  TfLiteInterpreter* interpreter = TfLiteInterpreterCreate(tflite_model, options);
+  TfLiteInterpreterOptionsDelete(options);
+  TfLiteModelDelete(tflite_model);
+  if (interpreter == nullptr) {
+    Throw(env, "failed to create TFLite interpreter");
+    return 0;
+  }
+  if (TfLiteInterpreterAllocateTensors(interpreter) != kTfLiteOk) {
+    TfLiteInterpreterDelete(interpreter);
+    Throw(env, "failed to allocate TFLite tensors");
+    return 0;
+  }
+  return reinterpret_cast<jlong>(
+      new TfLiteRunner(interpreter, static_cast<int>(text_capacity),
+                       static_cast<int>(refer_rows), static_cast<int>(refer_frames),
+                       static_cast<int>(sv_dim), static_cast<int>(semantic_capacity),
+                       static_cast<int>(audio_samples)));
+}
+
+JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunTfLite(
+    JNIEnv* env, jobject, jlong handle, jint semantic_length, jintArray semantic,
+    jintArray text, jfloatArray refer, jfloatArray sv, jfloatArray mask,
+    jfloatArray output) {
+  auto* runner = AsTfLiteRunner(handle);
+  if (runner == nullptr) {
+    Throw(env, "null TFLite runner");
+    return;
+  }
+  if (semantic_length < 1 || semantic_length > runner->semantic_capacity ||
+      env->GetArrayLength(semantic) != semantic_length ||
+      env->GetArrayLength(text) != runner->text_capacity ||
+      env->GetArrayLength(refer) != runner->refer_rows * runner->refer_frames ||
+      env->GetArrayLength(sv) != runner->sv_dim ||
+      env->GetArrayLength(mask) != runner->refer_frames) {
+    Throw(env, "invalid VITS buffer size");
+    return;
+  }
+  const int input_dims[3] = {1, 1, semantic_length};
+  if (TfLiteInterpreterResizeInputTensor(runner->interpreter, 0, input_dims, 3) != kTfLiteOk ||
+      TfLiteInterpreterAllocateTensors(runner->interpreter) != kTfLiteOk) {
+    Throw(env, "failed to resize TFLite semantic input");
+    return;
+  }
+  std::vector<int32_t> sem(semantic_length), txt(runner->text_capacity);
+  env->GetIntArrayRegion(semantic, 0, sem.size(), sem.data());
+  env->GetIntArrayRegion(text, 0, txt.size(), txt.data());
+  std::vector<float> ref(runner->refer_rows * runner->refer_frames),
+      emb(runner->sv_dim), msk(runner->refer_frames);
+  env->GetFloatArrayRegion(refer, 0, ref.size(), ref.data());
+  env->GetFloatArrayRegion(sv, 0, emb.size(), emb.data());
+  env->GetFloatArrayRegion(mask, 0, msk.size(), msk.data());
+  if (TfLiteTensorCopyFromBuffer(TfLiteInterpreterGetInputTensor(runner->interpreter, 0),
+                                 sem.data(), sem.size() * sizeof(int32_t)) != kTfLiteOk ||
+      TfLiteTensorCopyFromBuffer(TfLiteInterpreterGetInputTensor(runner->interpreter, 1),
+                                 txt.data(), txt.size() * sizeof(int32_t)) != kTfLiteOk ||
+      TfLiteTensorCopyFromBuffer(TfLiteInterpreterGetInputTensor(runner->interpreter, 2),
+                                 ref.data(), ref.size() * sizeof(float)) != kTfLiteOk ||
+      TfLiteTensorCopyFromBuffer(TfLiteInterpreterGetInputTensor(runner->interpreter, 3),
+                                 emb.data(), emb.size() * sizeof(float)) != kTfLiteOk ||
+      TfLiteTensorCopyFromBuffer(TfLiteInterpreterGetInputTensor(runner->interpreter, 4),
+                                 msk.data(), msk.size() * sizeof(float)) != kTfLiteOk) {
+    Throw(env, "failed to copy VITS inputs");
+    return;
+  }
+  if (TfLiteInterpreterInvoke(runner->interpreter) != kTfLiteOk) {
+    Throw(env, "TFLite interpreter invoke failed");
+    return;
+  }
+  const TfLiteTensor* out = TfLiteInterpreterGetOutputTensor(runner->interpreter, 0);
+  const size_t out_bytes = out == nullptr ? 0 : TfLiteTensorByteSize(out);
+  const size_t output_capacity_bytes =
+      static_cast<size_t>(env->GetArrayLength(output)) * sizeof(float);
+  if (out == nullptr || out_bytes > output_capacity_bytes) {
+    char message[160];
+    snprintf(message, sizeof(message),
+             "unexpected VITS output size: runtime=%zu buffer=%zu", out_bytes,
+             output_capacity_bytes);
+    Throw(env, message);
+    return;
+  }
+  std::vector<float> result(out_bytes / sizeof(float));
+  if (TfLiteTensorCopyToBuffer(out, result.data(), out_bytes) != kTfLiteOk) {
+    Throw(env, "failed to copy VITS output");
+    return;
+  }
+  env->SetFloatArrayRegion(output, 0, static_cast<jsize>(result.size()), result.data());
+}
+
+JNIEXPORT void JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeDestroyTfLite(
+    JNIEnv*, jobject, jlong handle) {
+  auto* runner = AsTfLiteRunner(handle);
+  if (runner != nullptr) {
+    TfLiteInterpreterDelete(runner->interpreter);
+    delete runner;
+  }
 }
 
 JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreate(

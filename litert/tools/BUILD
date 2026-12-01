@@ -1024,6 +1024,9 @@ litert_bin(
         "//litert/cc:litert_environment_options",
         "//litert/cc:litert_options",
         "//litert/cc:litert_tensor_buffer",
+        "//tflite/c:c_api",
+        "//tflite/c:common",
+        "//tflite/kernels:builtin_ops",
         "@com_google_absl//absl/types:span",
     ],
 )
