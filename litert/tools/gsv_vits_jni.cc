@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -752,20 +753,36 @@ JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2sStep(
   }
   std::vector<int64_t> y_values(y_len + 1);
   env->GetLongArrayRegion(y_values_array, 0, y_len + 1, y_values.data());
-  std::vector<float> k_cache(cache_floats, 0.0f);
-  std::vector<float> v_cache(cache_floats, 0.0f);
+
+  const size_t layer_floats = cache_floats / runner->layers;
   std::vector<float> initial(per_layer * runner->layers);
-  env->GetFloatArrayRegion(key_flat, 0, initial.size(), initial.data());
-  for (int layer = 0; layer < runner->layers; ++layer) {
-    std::copy(initial.begin() + layer * per_layer,
-              initial.begin() + (layer + 1) * per_layer,
-              k_cache.begin() + layer * cache_floats / runner->layers);
-  }
-  env->GetFloatArrayRegion(value_flat, 0, initial.size(), initial.data());
-  for (int layer = 0; layer < runner->layers; ++layer) {
-    std::copy(initial.begin() + layer * per_layer,
-              initial.begin() + (layer + 1) * per_layer,
-              v_cache.begin() + layer * cache_floats / runner->layers);
+
+  {
+    env->GetFloatArrayRegion(key_flat, 0, initial.size(), initial.data());
+    auto k_init = litert::TensorBufferScopedLock::Create<float>(
+        runner->inputs[2], litert::TensorBuffer::LockMode::kWrite);
+    ThrowIfError(env, k_init);
+    if (env->ExceptionCheck()) return 0;
+    float* k_dst = k_init->second;
+    std::fill(k_dst, k_dst + cache_floats, 0.0f);
+    for (int layer = 0; layer < runner->layers; ++layer) {
+      std::memcpy(k_dst + static_cast<size_t>(layer) * layer_floats,
+                  initial.data() + static_cast<size_t>(layer) * per_layer,
+                  per_layer * sizeof(float));
+    }
+
+    env->GetFloatArrayRegion(value_flat, 0, initial.size(), initial.data());
+    auto v_init = litert::TensorBufferScopedLock::Create<float>(
+        runner->inputs[3], litert::TensorBuffer::LockMode::kWrite);
+    ThrowIfError(env, v_init);
+    if (env->ExceptionCheck()) return 0;
+    float* v_dst = v_init->second;
+    std::fill(v_dst, v_dst + cache_floats, 0.0f);
+    for (int layer = 0; layer < runner->layers; ++layer) {
+      std::memcpy(v_dst + static_cast<size_t>(layer) * layer_floats,
+                  initial.data() + static_cast<size_t>(layer) * per_layer,
+                  per_layer * sizeof(float));
+    }
   }
 
   std::vector<float> write_mask(runner->cache_length, 0.0f);
@@ -791,8 +808,6 @@ JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2sStep(
     const int32_t position_index = static_cast<int32_t>(y_len + idx - 1);
     ThrowIfError(env, runner->inputs[0].Write(absl::MakeConstSpan(&last_token, 1)));
     ThrowIfError(env, runner->inputs[1].Write(absl::MakeConstSpan(&position_index, 1)));
-    ThrowIfError(env, runner->inputs[2].Write(absl::MakeConstSpan(k_cache.data(), k_cache.size())));
-    ThrowIfError(env, runner->inputs[3].Write(absl::MakeConstSpan(v_cache.data(), v_cache.size())));
     ThrowIfError(env, runner->inputs[4].Write(absl::MakeConstSpan(write_mask.data(), write_mask.size())));
     ThrowIfError(env, runner->inputs[5].Write(absl::MakeConstSpan(attention_bias.data(), attention_bias.size())));
     if (env->ExceptionCheck()) return 0;
@@ -803,16 +818,25 @@ JNIEXPORT jint JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeRunT2sStep(
     ThrowIfError(env, runner->outputs[2].Read(absl::MakeSpan(new_values.data(), new_values.size())));
     if (env->ExceptionCheck()) return 0;
 
-    for (int layer = 0; layer < runner->layers; ++layer) {
-      const size_t layer_size = cache_floats / runner->layers;
-      const size_t offset = static_cast<size_t>(layer) * layer_size +
-                            static_cast<size_t>(position) * runner->hidden;
-      std::copy(new_keys.begin() + static_cast<size_t>(layer) * runner->hidden,
-                new_keys.begin() + static_cast<size_t>(layer + 1) * runner->hidden,
-                k_cache.begin() + offset);
-      std::copy(new_values.begin() + static_cast<size_t>(layer) * runner->hidden,
-                new_values.begin() + static_cast<size_t>(layer + 1) * runner->hidden,
-                v_cache.begin() + offset);
+    {
+      auto k_lock = litert::TensorBufferScopedLock::Create<float>(
+          runner->inputs[2], litert::TensorBuffer::LockMode::kWrite);
+      auto v_lock = litert::TensorBufferScopedLock::Create<float>(
+          runner->inputs[3], litert::TensorBuffer::LockMode::kWrite);
+      ThrowIfError(env, k_lock);
+      ThrowIfError(env, v_lock);
+      if (env->ExceptionCheck()) return 0;
+      float* k_dst = k_lock->second;
+      float* v_dst = v_lock->second;
+      for (int layer = 0; layer < runner->layers; ++layer) {
+        const size_t offset = static_cast<size_t>(layer) * layer_floats +
+                              static_cast<size_t>(position) * runner->hidden;
+        const size_t token_offset = static_cast<size_t>(layer) * runner->hidden;
+        std::memcpy(k_dst + offset, new_keys.data() + token_offset,
+                    runner->hidden * sizeof(float));
+        std::memcpy(v_dst + offset, new_values.data() + token_offset,
+                    runner->hidden * sizeof(float));
+      }
     }
 
     const size_t vocab_limit = idx < 11 ? logits.size() - 1 : logits.size();
