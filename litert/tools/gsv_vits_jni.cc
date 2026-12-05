@@ -287,10 +287,14 @@ JNIEXPORT jlong JNICALL Java_ai_gsv_mobile_GsvVitsNative_nativeCreateWithSpecEx(
   auto options = litert::Options::Create();
   ThrowIfError(env, options);
   if (env->ExceptionCheck()) return 0;
+  auto jni_cpu_options = options->GetCpuOptions();
+  ThrowIfError(env, jni_cpu_options);
+  ThrowIfError(env, jni_cpu_options->SetNumThreads(4));
+  if (env->ExceptionCheck()) return 0;
   litert::HwAcceleratorSet accelerators =
-      mode == 0
+      (mode == 0 || mode == 10)
           ? (litert::HwAccelerators::kNpu | litert::HwAccelerators::kCpu)
-          : ((mode == 7 || mode == 8)
+          : ((mode == 7 || mode == 8 || mode == 9)
                  ? (litert::HwAccelerators::kGpu | litert::HwAccelerators::kCpu)
                  : litert::HwAcceleratorSet(litert::HwAccelerators::kCpu));
   auto status = options->SetHardwareAccelerators(accelerators);
